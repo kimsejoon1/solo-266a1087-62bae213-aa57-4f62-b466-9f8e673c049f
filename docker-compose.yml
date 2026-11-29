@@ -1,0 +1,18 @@
+services:
+  approval-api:
+    build: .
+    image: leased-line-approval:local
+    container_name: leased-line-approval
+    ports:
+      - "8000:8000"
+    environment:
+      TOPOLOGY_FILE: /app/topology.json
+      DATABASE_PATH: /data/circuits.sqlite3
+    volumes:
+      - approval-data:/data
+      # Uncomment to use a different local topology without rebuilding:
+      # - ./topology.json:/app/topology.json:ro
+    restart: unless-stopped
+
+volumes:
+  approval-data:

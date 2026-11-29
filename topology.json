@@ -1,0 +1,18 @@
+{
+  "name": "sample-park-ring",
+  "nodes": ["PE-1", "PE-2", "PE-3", "PE-4", "PE-5"],
+  "links": [
+    {"from": "PE-1", "to": "PE-2", "capacity": 100, "cable": "C1"},
+    {"from": "PE-2", "to": "PE-1", "capacity": 100, "cable": "C1"},
+    {"from": "PE-2", "to": "PE-3", "capacity": 100, "cable": "C2"},
+    {"from": "PE-3", "to": "PE-2", "capacity": 100, "cable": "C2"},
+    {"from": "PE-3", "to": "PE-4", "capacity": 100, "cable": "C3"},
+    {"from": "PE-4", "to": "PE-3", "capacity": 100, "cable": "C3"},
+    {"from": "PE-4", "to": "PE-5", "capacity": 100, "cable": "C4"},
+    {"from": "PE-5", "to": "PE-4", "capacity": 100, "cable": "C4"},
+    {"from": "PE-5", "to": "PE-1", "capacity": 100, "cable": "C5"},
+    {"from": "PE-1", "to": "PE-5", "capacity": 100, "cable": "C5"},
+    {"from": "PE-2", "to": "PE-4", "capacity": 80, "cable": "C6"},
+    {"from": "PE-4", "to": "PE-2", "capacity": 80, "cable": "C6"}
+  ]
+}
