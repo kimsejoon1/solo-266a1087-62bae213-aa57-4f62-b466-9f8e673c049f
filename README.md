@@ -142,6 +142,107 @@ uvicorn app.main:app --reload
 请求体与核准相同，返回结构也相同，但 `committed` 恒为 `false`，数据库不发生任何变化。
 网管可以先预检再正式提交。
 
+### `POST /egress/replay` — 出口整形回放
+
+改出口队列大小之前，网管可以把一段帧到达记录放进回放：指定**一条有向链路**、每条专线的
+**令牌桶容量**与**队列上限**（字节），以及每帧的**到达时刻（微秒）**、**专线编号**和
+**帧长（字节）**。服务按记录时钟逐帧给出**发送起止时刻**或**丢弃结果**。
+
+请求：
+
+```json
+{
+  "link": {"from": "PE-1", "to": "PE-2"},
+  "circuits": {
+    "C-100": {"bucket_capacity": 1500, "queue_limit": 6000}
+  },
+  "frames": [
+    {"arrival_time_us": 0,   "circuit_id": "C-100", "frame_length": 1500},
+    {"arrival_time_us": 20,  "circuit_id": "C-100", "frame_length": 1500},
+    {"arrival_time_us": 300, "circuit_id": "C-100", "frame_length": 1500}
+  ]
+}
+```
+
+上例中 `PE-1->PE-2` 容量 100 Mbps（12.5 字节/微秒），C-100 获批 40 Mbps
+（5 字节/微秒）：首帧 0–120 us；第二帧到达后令牌不足，等到 300 us 才开送，
+300–420 us；第三帧 600–720 us。
+
+| 字段 | 说明 |
+| --- | --- |
+| `link` | 有向链路 `{"from", "to"}`；容量默认取自拓扑，单位 Mbps，可用 `capacity` 覆盖做假设分析 |
+| `circuits` | 以专线编号为键的配置，`bucket_capacity` 与 `queue_limit` 单位为字节 |
+| `frames` | 帧记录；`arrival_time_us` 为微秒，`frame_length` 为字节 |
+
+也接受 `from` / `to` 平铺的链路、链路别名（`source`/`target`）、`lines`/`configs` 等
+配置键、`arrival_us`/`time_us`/`length` 等字段别名，以及按专线分组的帧记录。
+
+回放规则：
+
+* **快照语义**：回放使用发起请求时的生效主路与获批带宽；回放开始后仍可改配或撤销专线，
+  这些变化不会影响本次回放结果。
+* 记录中出现的专线必须**已核准**，且其**主路经过该有向链路**；否则**整次回放被拒绝**
+  （`409`），`rejections` 逐条给出原因（`circuit_not_approved` /
+  `link_not_on_primary_path`）。
+* 每条专线的令牌桶**初始为满**，按获批带宽持续补充（8 Mbps = 1 字节/微秒），
+  **帧开送时**才按帧长扣令牌；令牌不足时该线队首等待，不阻塞其他线。
+* 出口按链路容量逐帧串行发送，一帧发完才换下一帧。
+* 出口空闲时，从**令牌够用**的各线队首中选出**到达最早**的一帧立即发送；同刻到达的帧
+  按输入顺序决定先后。先处理完同一时刻的全部到达，再选下一帧。
+* 每线队列只统计**本线待发**字节（正在发送的帧不计入）；新到帧装不下就丢弃该帧
+  （`drop_reason: "queue_full"`），不影响同刻后续帧。
+* 帧长超过该线桶容量属于非法请求（`422`，`frame_exceeds_bucket_capacity`）。
+* 最后一批到达之后继续排空队列，因此每一帧都有结果；丢弃的帧没有发送时刻。
+
+响应（节选）：
+
+```json
+{
+  "status": "completed",
+  "replayed": true,
+  "link": {"from": "PE-1", "to": "PE-2", "capacity_mbps": 100, "cable": "C1"},
+  "frame_count": 3,
+  "sent": 3,
+  "dropped": 0,
+  "duration_us": 720,
+  "frames": [
+    {
+      "index": 0,
+      "arrival_time_us": 0,
+      "circuit_id": "C-100",
+      "frame_length": 1500,
+      "status": "sent",
+      "send_start_us": 0,
+      "send_end_us": 120,
+      "queue_delay_us": 0,
+      "queue_bytes_at_arrival": 0,
+      "drop_reason": null
+    }
+  ],
+  "transmissions": [
+    {"sequence": 0, "index": 0, "circuit_id": "C-100",
+     "start_us": 0, "end_us": 120, "duration_us": 120}
+  ],
+  "circuits": [
+    {"circuit_id": "C-100", "bandwidth_mbps": 40,
+     "bucket_capacity": 1500, "queue_limit": 6000,
+     "frames_sent": 1, "frames_dropped": 0,
+     "peak_queue_bytes": 0, "max_queue_delay_us": 0}
+  ]
+}
+```
+
+`frames` 中的每一项：已发送的帧带 `start_us`/`end_us`（另附 `send_start_us`/
+`send_end_us`、`start_time_us`/`end_time_us` 别名），被丢弃的帧 `status` 为
+`"dropped"`，`drop_reason` 为 `"queue_full"`，发送时刻为 `null`。响应还包含
+`results`（与 `frames` 相同）、`summary`、每线的 `peak_queue_bytes`、
+`max_queue_delay_us` 等汇总，便于判断哪些专线会排队或丢帧。
+
+同义路由：`POST /egress/shaping/replay`、`POST /egress/queue-replay`、
+`POST /egress-shaping/replay`、`POST /shaping/replay`、`POST /replay/egress`、
+`POST /egress-replay`、`POST /queue/replay`、`POST /links/replay`、`POST /replay` 等；
+也可以用路径形式 `POST /links/{from}/{to}/replay`（请求体无需再给 `link`）。
+
 ### 查询
 
 | 方法 | 路径 | 说明 |
@@ -184,6 +285,16 @@ curl -s -X POST localhost:8000/circuits/check -H 'content-type: application/json
 
 # 4. 复核所有场景
 curl -s localhost:8000/network/state | python3 -m json.tool
+
+# 5. 回放一段帧到达记录（C-100 主路经过 PE-1->PE-2）
+curl -s -X POST localhost:8000/egress/replay -H 'content-type: application/json' -d '{
+  "link": {"from": "PE-1", "to": "PE-2"},
+  "circuits": {"C-100": {"bucket_capacity": 1500, "queue_limit": 6000}},
+  "frames": [
+    {"arrival_time_us": 0, "circuit_id": "C-100", "frame_length": 1500},
+    {"arrival_time_us": 20, "circuit_id": "C-100", "frame_length": 1500}
+  ]
+}' | python3 -m json.tool
 ```
 
 ## 测试
@@ -196,10 +307,17 @@ python3 -m pytest -q
 同编号替换与驳回后旧方案保留、删除后释放容量、并发提交时「只批得下一笔」且
 所有生效方案在全部场景下始终可行、重启后方案仍在。
 
+出口整形回放的测试还覆盖：令牌桶初始满与按获批带宽补充、逐帧串行发送、
+同刻到达按输入顺序、令牌不足的队首不阻塞其他线、逐线队列上限与丢帧、
+帧长超过桶容量/未知链路/未核准或主路不经过链路时拒绝整次回放、
+回放使用发起时的带宽快照、以及各类请求别名。
+
 ## 实现说明
 
 * `app/topology.py`：拓扑解析与校验。
 * `app/engine.py`：纯函数核算引擎，输入完整生效方案集合，输出逐场景结果。
+* `app/shaping.py`：出口整形回放的解析、校验与离散事件模拟；所有时刻与字节数用
+  `Fraction` 精确计算，避免浮点误差影响选帧结果。
 * `app/storage.py`：SQLite 持久化；`BEGIN IMMEDIATE` + 进程内锁把「读取生效方案 → 核算 →
   写入」做成一个原子事务，保证并发申请下不超卖。
 * `app/main.py`：FastAPI 路由、请求校验、响应组装。

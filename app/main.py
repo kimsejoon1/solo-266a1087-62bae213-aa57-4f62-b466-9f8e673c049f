@@ -6,11 +6,18 @@ import os
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Response, status
+from fastapi import Body, FastAPI, HTTPException, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__
 from .engine import CircuitPlan, Evaluation, evaluate
+from .shaping import (
+    ReplayRejected,
+    ShapingValidationError,
+    UnknownLinkError,
+    build_replay,
+)
 from .storage import CircuitRepository
 from .topology import Topology, TopologyError, load_topology
 from .util import display_number
@@ -110,6 +117,7 @@ def create_app(
             "endpoints": [
                 "POST /circuits/approve",
                 "POST /circuits/check",
+                "POST /egress/replay",
                 "GET /circuits",
                 "GET /circuits/{circuit_id}",
                 "DELETE /circuits/{circuit_id}",
@@ -296,6 +304,96 @@ def create_app(
     @app.post("/circuits", tags=["circuits"])
     def submit_circuit(payload: ApprovalRequest, response: Response) -> dict:
         return _approve(payload, response)
+
+    # --------------------------------------------------------- egress replay
+    def _replay(payload: dict) -> Response:
+        # Snapshot the effective plans exactly once, at the moment the replay
+        # is initiated.  The simulation itself is pure and does not hold any
+        # lock, so circuits may still be reconfigured or withdrawn while it
+        # runs; those changes do not affect this replay.
+        plans = repository.load_plans()
+        try:
+            result = build_replay(payload, topology, plans)
+        except ReplayRejected as exc:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT, content=exc.to_dict()
+            )
+        except UnknownLinkError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND, content=exc.to_dict()
+            )
+        except ShapingValidationError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                content=exc.to_dict(),
+            )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=result.to_dict())
+
+    # The canonical route is /egress/replay.  The aliases make the API easier
+    # to discover and keep older clients working.
+    replay_paths = (
+        "/egress/replay",
+        "/egress/shaping/replay",
+        "/egress/queue-replay",
+        "/egress/queue/replay",
+        "/replay/egress",
+        "/egress-shaping/replay",
+        "/egress-shaping-replay",
+        "/shaping/replay",
+        "/shaper/replay",
+        "/egress-replay",
+        "/queue/replay",
+        "/links/replay",
+        "/link/replay",
+        "/traffic/replay",
+        "/frames/replay",
+        "/circuits/replay",
+        "/replay",
+    )
+
+    def egress_replay(payload: dict = Body(...)) -> Response:
+        """Replay a frame arrival record through one link's egress shaper."""
+
+        return _replay(payload)
+
+    for index, replay_path in enumerate(replay_paths):
+        operation_id = "replay_egress"
+        if replay_path != "/egress/replay":
+            operation_id = f"replay_egress_variant_{index}"
+        app.add_api_route(
+            replay_path,
+            egress_replay,
+            methods=["POST"],
+            tags=["replay"],
+            summary="Replay an egress shaping record on one directed link",
+            operation_id=operation_id,
+            status_code=status.HTTP_200_OK,
+        )
+
+    def replay_link(
+        from_node: str, to_node: str, payload: dict = Body(...)
+    ) -> Response:
+        """Link-in-path variant: the path names the directed link."""
+
+        body = dict(payload) if isinstance(payload, dict) else {}
+        body["link"] = {"from": from_node, "to": to_node}
+        return _replay(body)
+
+    for index, replay_path in enumerate(
+        (
+            "/links/{from_node}/{to_node}/replay",
+            "/egress/{from_node}/{to_node}/replay",
+        )
+    ):
+        app.add_api_route(
+            replay_path,
+            replay_link,
+            methods=["POST"],
+            tags=["replay"],
+            summary="Replay an egress shaping record on one directed link",
+            operation_id=f"replay_egress_link_{index}",
+            status_code=status.HTTP_200_OK,
+        )
 
     # ------------------------------------------------------------ network view
     @app.get("/network/state", tags=["meta"])
